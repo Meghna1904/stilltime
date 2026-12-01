@@ -4,6 +4,9 @@ const reminderInterval = 45 * minute;
 const maxMinutes = 99 * 60 + 59;
 const preferenceKey = 'stilltime.preferences';
 const sessionKey = 'stilltime.active-session';
+const historyKey = 'stilltime.history';
+const historyLimit = 30;
+const nudgeOptions = [0, 5, 10, 15];
 const baseTitle = 'Stilltime Focus Timer';
 
 function readStored(storageName, key) {
@@ -33,9 +36,18 @@ const preferences = {
   minutes: validMinutes(stored?.minutes) ? stored.minutes : 120,
   sound: (stored?.sound ?? previous?.sound) === true,
   theme: stored?.theme === 'light' || stored?.theme === 'dark' ? stored.theme : null,
+  keepAwake: stored?.keepAwake === true,
+  breakNudge: nudgeOptions.includes(stored?.breakNudge) ? stored.breakNudge : 0,
 };
 
 let session = readStored('sessionStorage', sessionKey);
+if (session && !Array.isArray(session.segments)) {
+  const earlier = session.phaseStartedAt - session.startedAt;
+  session.segments = earlier > 0 ? [{ kind: 'earlier', duration: earlier }] : [];
+}
+let recentSessions = [];
+let wakeLock;
+let wakeRequestPending = false;
 let refreshId;
 let audio;
 let lastClockSeconds;
@@ -47,11 +59,14 @@ const progress = byId('progress-value');
 const sessionForm = byId('session-form');
 const hoursInput = byId('duration-hours');
 const minutesInput = byId('duration-minutes');
+const nudgeSelect = byId('break-nudge');
 const presets = [...sessionForm.querySelectorAll('[data-minutes]')];
 const sessionDetails = byId('session-details');
 const breakButton = byId('break-button');
 const endButton = byId('end-button');
 const newButton = byId('new-button');
+const wakeButton = byId('wake-toggle');
+const wakeFeedback = byId('wake-feedback');
 const themeButton = byId('theme-toggle');
 const themeColor = document.querySelector('meta[name="theme-color"]');
 const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
@@ -59,7 +74,11 @@ const soundButton = byId('sound');
 const fullscreenButton = byId('fullscreen');
 const reminder = byId('reminder');
 const reminderText = byId('reminder-text');
+const reminderIcon = byId('reminder-icon');
 const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+const historyDialog = byId('history-dialog');
+const historyDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+const segmentNames = { focus: 'Focus', break: 'Break', earlier: 'Earlier activity' };
 
 function storeSession() {
   writeStored('sessionStorage', sessionKey, session);
@@ -128,19 +147,29 @@ function renderClock(seconds, animate = false) {
   document.title = session && session.endedAt === null ? parts.join(':') + ' | Stilltime' : baseTitle;
 }
 
-function renderTotal(id, seconds) {
+function formatDuration(seconds) {
   const [hours, minutes, remainder] = timeParts(seconds);
+  return hours ? hours + ':' + pad(minutes) + ':' + pad(remainder) : minutes + ':' + pad(remainder);
+}
+
+function renderTotal(id, seconds) {
   const total = byId(id);
-  setText(total, hours ? hours + ':' + pad(minutes) + ':' + pad(remainder) : minutes + ':' + pad(remainder));
+  setText(total, formatDuration(seconds));
   const label = readableTime(seconds);
   if (total.getAttribute('aria-label') !== label) total.setAttribute('aria-label', label);
 }
 
+function sessionTimes(at) {
+  const focusThrough = session.onBreak ? session.phaseStartedAt : at;
+  return {
+    focusTime: focusThrough - session.startedAt - session.breakTime,
+    breakTime: session.breakTime + at - focusThrough,
+  };
+}
+
 function renderSession(at, animate = false) {
   const duration = session.deadline - session.startedAt;
-  const focusThrough = session.onBreak ? session.phaseStartedAt : at;
-  const focusTime = focusThrough - session.startedAt - session.breakTime;
-  const breakTime = session.breakTime + at - focusThrough;
+  const { focusTime, breakTime } = sessionTimes(at);
   const remaining = Math.max(0, duration - focusTime);
   const focusSeconds = Math.floor(focusTime / 1000);
   const breakSeconds = Math.floor(breakTime / 1000);
@@ -150,6 +179,78 @@ function renderSession(at, animate = false) {
   renderTotal('focus-total', focusSeconds);
   renderTotal('break-total', breakSeconds);
   renderTotal('elapsed-total', focusSeconds + breakSeconds);
+}
+
+function currentSegment(at) {
+  return { kind: session.onBreak ? 'break' : 'focus', duration: at - session.phaseStartedAt };
+}
+
+function renderTimeline() {
+  const timeline = byId('timeline');
+  const segments = [...session.segments, currentSegment(session.endedAt)].filter(segment => segment.duration > 0);
+  timeline.hidden = segments.length === 0;
+  timeline.open = false;
+  byId('timeline-chart').hidden = timeline.hidden;
+  byId('timeline-earlier').hidden = !segments.some(segment => segment.kind === 'earlier');
+
+  const bars = [];
+  const entries = [];
+  for (const { kind, duration } of segments) {
+    const seconds = Math.floor(duration / 1000);
+    const label = segmentNames[kind] + ', ' + (seconds ? formatDuration(seconds) : 'under 1 second');
+    const bar = document.createElement('span');
+    bar.dataset.kind = kind;
+    bar.style.flexGrow = duration;
+    bar.title = label;
+    bars.push(bar);
+    const entry = document.createElement('li');
+    entry.textContent = label;
+    entries.push(entry);
+  }
+  byId('timeline-track').replaceChildren(...bars);
+  byId('timeline-list').replaceChildren(...entries);
+}
+
+function loadHistory() {
+  const saved = readStored('localStorage', historyKey);
+  if (!Array.isArray(saved)) return recentSessions;
+  const entries = new Map(recentSessions.map(entry => [entry.id, entry]));
+  for (const entry of saved) entries.set(entry.id, entry);
+  return [...entries.values()].sort((first, second) => second.endedAt - first.endedAt).slice(0, historyLimit);
+}
+
+function recordHistory(at) {
+  if (at <= session.startedAt) return;
+  const { focusTime, breakTime } = sessionTimes(at);
+  const entry = {
+    id: session.startedAt + '-' + at,
+    endedAt: at,
+    focusTime,
+    breakTime,
+  };
+  recentSessions = [entry, ...loadHistory().filter(item => item.id !== entry.id)].slice(0, historyLimit);
+  writeStored('localStorage', historyKey, recentSessions);
+  if (historyDialog.open) renderHistory();
+}
+
+function renderHistory() {
+  const entries = loadHistory();
+  byId('history-empty').hidden = entries.length > 0;
+  byId('history-table').hidden = entries.length === 0;
+  byId('history-rows').replaceChildren(...entries.map(({ endedAt, focusTime, breakTime }) => {
+    const row = document.createElement('tr');
+    const date = document.createElement('time');
+    date.dateTime = new Date(endedAt).toISOString();
+    date.textContent = historyDate.format(endedAt);
+    row.insertCell().append(date);
+    for (const duration of [focusTime, breakTime]) {
+      const seconds = Math.floor(duration / 1000);
+      const cell = row.insertCell();
+      cell.textContent = formatDuration(seconds);
+      cell.setAttribute('aria-label', readableTime(seconds));
+    }
+    return row;
+  }));
 }
 
 function renderControls() {
@@ -164,9 +265,17 @@ function renderControls() {
   newButton.hidden = !session || active;
   setText(breakButton.querySelector('span'), onBreak ? 'Break over' : 'Take a break');
   setIcon(breakButton, onBreak ? 'play' : 'cup');
+  if (!session || active) {
+    byId('timeline').hidden = true;
+    byId('timeline-chart').hidden = true;
+  }
 
   reminder.hidden = !active || !session.reminderVisible;
-  setText(reminderText, reminder.hidden ? '' : 'Time to stretch and drink some water.');
+  const message = onBreak
+    ? 'Your ' + session.breakNudge + '-minute break nudge. Ready to focus again?'
+    : 'Time to stretch and drink some water.';
+  setIcon(reminderIcon, onBreak ? 'cup' : 'water');
+  setText(reminderText, reminder.hidden ? '' : message);
 }
 
 function focusDeadline() {
@@ -182,9 +291,12 @@ function finishSession(at, notify = false) {
   session.reminderVisible = false;
   window.clearInterval(refreshId);
   storeSession();
+  recordHistory(at);
   renderSession(at);
   const focusWasOnControls = sessionDetails.contains(document.activeElement);
   renderControls();
+  renderTimeline();
+  updateWakeLock();
   if (focusWasOnControls) heading.focus();
   if (notify) playChime();
   document.title = baseTitle;
@@ -199,9 +311,12 @@ function updateCountdown() {
   }
 
   renderSession(at, true);
-  const focusIntervals = Math.floor((at - session.phaseStartedAt) / reminderInterval);
-  if (!session.onBreak && focusIntervals > session.remindersShown) {
-    session.remindersShown = focusIntervals;
+  const phaseElapsed = at - session.phaseStartedAt;
+  const due = session.onBreak
+    ? Number(session.breakNudge > 0 && phaseElapsed >= session.breakNudge * minute)
+    : Math.floor(phaseElapsed / reminderInterval);
+  if (due > session.remindersShown) {
+    session.remindersShown = due;
     session.reminderVisible = true;
     storeSession();
     renderControls();
@@ -245,12 +360,15 @@ function startSession(event) {
     onBreak: false,
     remindersShown: 0,
     reminderVisible: false,
+    breakNudge: preferences.breakNudge,
+    segments: [],
   };
   if (preferences.sound) prepareAudio();
   storeSession();
   renderControls();
   refreshId = window.setInterval(updateCountdown, 125);
   updateCountdown();
+  updateWakeLock();
   breakButton.focus();
 }
 
@@ -261,6 +379,8 @@ function toggleBreak() {
     finishSession(at, true);
     return;
   }
+  const segment = currentSegment(at);
+  if (segment.duration > 0) session.segments.push(segment);
   if (session.onBreak) session.breakTime += at - session.phaseStartedAt;
   session.onBreak = !session.onBreak;
   session.phaseStartedAt = at;
@@ -316,6 +436,53 @@ function renderSound() {
   setIcon(soundButton, preferences.sound ? 'sound-on' : 'sound-off');
 }
 
+function wantsWakeLock() {
+  return preferences.keepAwake && session?.endedAt === null && !document.hidden;
+}
+
+function renderWakeButton() {
+  wakeButton.setAttribute('aria-pressed', String(preferences.keepAwake && !wakeButton.disabled));
+  wakeButton.title = wakeButton.disabled ? 'Keep screen awake is unavailable in this browser'
+    : wakeLock && !wakeLock.released ? 'Screen is being kept awake'
+    : preferences.keepAwake ? 'Keep screen awake is enabled for active sessions' : 'Keep screen awake';
+}
+
+async function updateWakeLock() {
+  if (wakeButton.disabled) return;
+  if (!wantsWakeLock()) {
+    const previousLock = wakeLock;
+    wakeLock = undefined;
+    wakeFeedback.hidden = true;
+    if (previousLock && !previousLock.released) await previousLock.release().catch(() => {});
+    renderWakeButton();
+    return;
+  }
+  if ((wakeLock && !wakeLock.released) || wakeRequestPending) return;
+
+  wakeRequestPending = true;
+  try {
+    const lock = await navigator.wakeLock.request('screen');
+    if (!wantsWakeLock()) {
+      await lock.release();
+      return;
+    }
+    wakeLock = lock;
+    wakeFeedback.hidden = true;
+    lock.addEventListener('release', () => {
+      if (wakeLock === lock) wakeLock = undefined;
+      renderWakeButton();
+    }, { once: true });
+  } catch {
+    if (wantsWakeLock()) {
+      wakeFeedback.hidden = false;
+      setText(wakeFeedback, 'Your browser couldn’t keep the screen awake.');
+    }
+  } finally {
+    wakeRequestPending = false;
+    renderWakeButton();
+  }
+}
+
 async function toggleFullscreen() {
   if (!document.fullscreenEnabled) return;
   try {
@@ -335,6 +502,11 @@ function renderFullscreen() {
 presets.forEach(button => button.addEventListener('click', () => setDuration(Number(button.dataset.minutes))));
 sessionForm.addEventListener('input', renderDuration);
 sessionForm.addEventListener('submit', startSession);
+nudgeSelect.value = preferences.breakNudge;
+nudgeSelect.addEventListener('change', () => {
+  preferences.breakNudge = Number(nudgeSelect.value);
+  writeStored('localStorage', preferenceKey, preferences);
+});
 breakButton.addEventListener('click', toggleBreak);
 endButton.addEventListener('click', () => {
   if (session?.endedAt === null) {
@@ -368,13 +540,28 @@ soundButton.addEventListener('click', () => {
   renderSound();
   writeStored('localStorage', preferenceKey, preferences);
 });
+wakeButton.disabled = !navigator.wakeLock;
+wakeButton.addEventListener('click', () => {
+  preferences.keepAwake = !preferences.keepAwake;
+  writeStored('localStorage', preferenceKey, preferences);
+  renderWakeButton();
+  updateWakeLock();
+});
+byId('open-history').addEventListener('click', () => {
+  renderHistory();
+  historyDialog.showModal();
+});
+byId('close-history').addEventListener('click', () => historyDialog.close());
 fullscreenButton.disabled = !document.fullscreenEnabled;
 if (fullscreenButton.disabled) labelButton(fullscreenButton, 'Fullscreen unavailable');
 fullscreenButton.addEventListener('click', toggleFullscreen);
 document.addEventListener('fullscreenchange', renderFullscreen);
-document.addEventListener('visibilitychange', updateCountdown);
+document.addEventListener('visibilitychange', () => {
+  updateCountdown();
+  updateWakeLock();
+});
 document.addEventListener('keydown', event => {
-  if (event.repeat || event.altKey || event.ctrlKey || event.metaKey) return;
+  if (historyDialog.open || event.repeat || event.altKey || event.ctrlKey || event.metaKey) return;
   if (event.target.closest('input, textarea, select, [contenteditable]')) return;
   if (event.code === 'Space' && !event.target.closest('button')) {
     if (session && session.endedAt !== null) return;
@@ -390,12 +577,17 @@ document.addEventListener('keydown', event => {
 
 renderTheme();
 renderSound();
+renderWakeButton();
 renderControls();
 if (!session) {
   setDuration(preferences.minutes);
 } else if (session.endedAt !== null) {
   renderSession(session.endedAt);
+  renderTimeline();
 } else {
   updateCountdown();
-  if (session.endedAt === null) refreshId = window.setInterval(updateCountdown, 125);
+  if (session.endedAt === null) {
+    refreshId = window.setInterval(updateCountdown, 125);
+    updateWakeLock();
+  }
 }

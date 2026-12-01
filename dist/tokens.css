@@ -19,6 +19,8 @@
   --colon: light-dark(#6874a0, #939bc9);
   --seam: light-dark(#11172f, #14182d);
   --shadow: light-dark(#141b4924, #06071466);
+  --backdrop: #11172f99;
+  --timeline-break: light-dark(#af592c, #efa474);
   --clear: transparent;
   --heading-size: 1.75rem;
   --font-body: system-ui, sans-serif;
