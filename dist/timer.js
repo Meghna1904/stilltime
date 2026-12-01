@@ -138,16 +138,18 @@ function renderTotal(id, seconds) {
 
 function renderSession(at, animate = false) {
   const duration = session.deadline - session.startedAt;
-  const elapsed = at - session.startedAt;
-  const breakTime = session.breakTime + (session.onBreak ? at - session.phaseStartedAt : 0);
-  const elapsedSeconds = Math.floor(elapsed / 1000);
+  const focusThrough = session.onBreak ? session.phaseStartedAt : at;
+  const focusTime = focusThrough - session.startedAt - session.breakTime;
+  const breakTime = session.breakTime + at - focusThrough;
+  const remaining = Math.max(0, duration - focusTime);
+  const focusSeconds = Math.floor(focusTime / 1000);
   const breakSeconds = Math.floor(breakTime / 1000);
 
-  renderClock(Math.ceil((duration - elapsed) / 1000), animate);
-  progress.style.setProperty('--remaining', (100 - 100 * elapsed / duration) + '%');
-  renderTotal('focus-total', elapsedSeconds - breakSeconds);
+  renderClock(Math.ceil(remaining / 1000), animate);
+  progress.style.setProperty('--remaining', (100 * remaining / duration) + '%');
+  renderTotal('focus-total', focusSeconds);
   renderTotal('break-total', breakSeconds);
-  renderTotal('elapsed-total', elapsedSeconds);
+  renderTotal('elapsed-total', focusSeconds + breakSeconds);
 }
 
 function renderControls() {
@@ -167,8 +169,12 @@ function renderControls() {
   setText(reminderText, reminder.hidden ? '' : 'Time to stretch and drink some water.');
 }
 
+function focusDeadline() {
+  return session.onBreak ? Infinity : session.deadline + session.breakTime;
+}
+
 function sessionTime() {
-  return Math.min(session.deadline, Math.max(session.phaseStartedAt, Date.now()));
+  return Math.min(focusDeadline(), Math.max(session.phaseStartedAt, Date.now()));
 }
 
 function finishSession(at, notify = false) {
@@ -187,8 +193,8 @@ function finishSession(at, notify = false) {
 function updateCountdown() {
   if (!session || session.endedAt !== null) return;
   const at = sessionTime();
-  if (at >= session.deadline) {
-    finishSession(session.deadline, true);
+  if (at === focusDeadline()) {
+    finishSession(at, true);
     return;
   }
 
@@ -251,8 +257,8 @@ function startSession(event) {
 function toggleBreak() {
   if (!session || session.endedAt !== null) return;
   const at = sessionTime();
-  if (at >= session.deadline) {
-    finishSession(session.deadline, true);
+  if (at === focusDeadline()) {
+    finishSession(at, true);
     return;
   }
   if (session.onBreak) session.breakTime += at - session.phaseStartedAt;
@@ -333,7 +339,7 @@ breakButton.addEventListener('click', toggleBreak);
 endButton.addEventListener('click', () => {
   if (session?.endedAt === null) {
     const at = sessionTime();
-    finishSession(at, at === session.deadline);
+    finishSession(at, at === focusDeadline());
   }
 });
 newButton.addEventListener('click', () => {
