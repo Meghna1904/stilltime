@@ -1,0 +1,28 @@
+/* Hallmark v2.0.0 · shape: app screen · theme: custom · signature: split-flap numerals */
+/* critique: navy flip panels carry the weight against light lavender and cobalt controls. */
+:root {
+  color-scheme: light dark;
+  --ground: light-dark(#eeeff8, #151729);
+  --panel: light-dark(#fafaff, #1d2038);
+  --rule: light-dark(#c1c5da, #525879);
+  --selection-border: light-dark(#a0abe7, #676fb8);
+  --selected: light-dark(#e1e6fd, #292e53);
+  --ink: light-dark(#191d36, #edeefe);
+  --subtle: light-dark(#4f566f, #b7bcda);
+  --accent: light-dark(#3048b3, #b9c1ff);
+  --accent-hover: light-dark(#24388f, #d1d6ff);
+  --button-ink: light-dark(#fafaff, #1b2346);
+  --card-top: light-dark(#272e52, #292e4b);
+  --card-bottom: light-dark(#1f2646, #222641);
+  --card-border: light-dark(#414a70, #444a70);
+  --numeral: light-dark(#f5f6ff, #eff0ff);
+  --colon: light-dark(#6874a0, #939bc9);
+  --seam: light-dark(#11172f, #14182d);
+  --shadow: light-dark(#141b4924, #06071466);
+  --clear: transparent;
+  --heading-size: 1.75rem;
+  --font-body: system-ui, sans-serif;
+  --font-clock: "Arial", sans-serif;
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
